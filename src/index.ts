@@ -67,7 +67,7 @@ export interface ClientOptions {
   fetch?: typeof fetch;
 }
 
-const DEFAULT_BASE_URL = 'https://recap.kagedcap.io';
+const DEFAULT_BASE_URL = 'https://api.kagedcap.io';
 
 /** Derive the task string from the enterprise flag and whether a proxy is present. */
 export function deriveTask(enterprise: boolean, hasProxy: boolean): Task {
