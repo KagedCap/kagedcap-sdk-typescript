@@ -1,0 +1,17 @@
+{
+  "name": "@kagedcap/sdk",
+  "version": "0.1.0",
+  "description": "Official KagedCap TypeScript SDK — solve reCAPTCHA v3 tokens.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "tsc -p tsconfig.json"
+  },
+  "keywords": ["kagedcap", "recaptcha", "captcha", "solver"],
+  "devDependencies": { "typescript": "^5.7.3" }
+}
