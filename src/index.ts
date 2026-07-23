@@ -10,6 +10,8 @@ export const TASKS = [
   'ReCaptchaV3TaskProxyLess',
   'ReCaptchaV3EnterpriseTask',
   'ReCaptchaV3EnterpriseTaskProxyLess',
+  'ReCaptchaV2Task',
+  'ReCaptchaV2TaskProxyLess',
 ] as const;
 export type Task = (typeof TASKS)[number];
 
@@ -18,11 +20,13 @@ export interface SolveParams {
   sitekey: string;
   /** Page URL the captcha appears on. */
   url: string;
-  /** reCAPTCHA action (required for v3). */
-  action: string;
-  /** Explicit task — overrides `enterprise`/`proxy` derivation when set. */
+  /** reCAPTCHA action — required for v3, ignored for v2. */
+  action?: string;
+  /** Explicit task — overrides `version`/`enterprise`/`proxy` derivation when set. */
   task?: Task;
-  /** Convenience: pick the Enterprise task family. Ignored if `task` is set. */
+  /** reCAPTCHA version: 'v3' (default) or 'v2' (invisible). Ignored if `task` is set. */
+  version?: 'v2' | 'v3';
+  /** Convenience: pick the Enterprise task family (v3 only). Ignored if `task` is set. */
   enterprise?: boolean;
   /** Proxy (`host:port:user:pass` or `scheme://user:pass@host:port`). Omit for a ProxyLess solve. */
   proxy?: string;
@@ -69,10 +73,12 @@ export interface ClientOptions {
 
 const DEFAULT_BASE_URL = 'https://api.kagedcap.io';
 
-/** Derive the task string from the enterprise flag and whether a proxy is present. */
-export function deriveTask(enterprise: boolean, hasProxy: boolean): Task {
+/** Derive the task string from version, the enterprise flag, and whether a proxy is present. */
+export function deriveTask(enterprise: boolean, hasProxy: boolean, version: 'v2' | 'v3' = 'v3'): Task {
+  const suffix = hasProxy ? 'Task' : 'TaskProxyLess';
+  if (version === 'v2') return `ReCaptchaV2${suffix}` as Task; // no enterprise variant for v2 yet
   const base = enterprise ? 'ReCaptchaV3Enterprise' : 'ReCaptchaV3';
-  return `${base}${hasProxy ? 'Task' : 'TaskProxyLess'}` as Task;
+  return `${base}${suffix}` as Task;
 }
 
 export class KagedCapClient {
@@ -93,7 +99,7 @@ export class KagedCapClient {
 
   /** Solve a captcha and return the token. Throws KagedCapError on failure. */
   async solve(params: SolveParams): Promise<SolveResult> {
-    const task = params.task ?? deriveTask(params.enterprise ?? false, Boolean(params.proxy));
+    const task = params.task ?? deriveTask(params.enterprise ?? false, Boolean(params.proxy), params.version ?? 'v3');
     return this.request<SolveResult>('POST', '/solve', {
       task,
       url: params.url,
