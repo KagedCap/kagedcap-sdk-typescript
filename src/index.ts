@@ -1,8 +1,12 @@
 /**
- * KagedCap TypeScript SDK — solve reCAPTCHA v3 tokens with an API key.
+ * KagedCap TypeScript SDK — solve reCAPTCHA, Ticketmaster tmpt, and Kasada with an API key.
  *
  *   const kc = new KagedCapClient(process.env.KAGEDCAP_API_KEY!);
  *   const { token } = await kc.solve({ sitekey: '6Lc…', url: 'https://…', action: 'login', enterprise: true });
+ *
+ *   // Kasada — the login session keeps its headers and resends them on reload.
+ *   const login = await kc.kasadaLogin({ site: 'ticketmaster', proxy });
+ *   const fresh = await kc.kasadaReload(login);
  */
 
 export const TASKS = [
@@ -12,6 +16,9 @@ export const TASKS = [
   'ReCaptchaV3EnterpriseTaskProxyLess',
   'ReCaptchaV2Task',
   'ReCaptchaV2TaskProxyLess',
+  'TicketmasterTmptTask',
+  'KasadaLogin',
+  'KasadaReload',
 ] as const;
 export type Task = (typeof TASKS)[number];
 
@@ -43,6 +50,45 @@ export interface SolveResult {
   task: string;
   score: number | null;
   verification: unknown | null;
+}
+
+/** Inputs to start a Kasada session (KasadaLogin). */
+export interface KasadaLoginParams {
+  /** Proxy — required; the Kasada token is IP-bound, so reuse it on the target request. */
+  proxy: string;
+  /** Kasada site flow, e.g. 'ticketmaster'. Defaults server-side when omitted. */
+  site?: string;
+  /** Optional informational page URL. */
+  url?: string;
+}
+
+/** Inputs to refresh a Kasada session (KasadaReload). */
+export interface KasadaReloadParams {
+  /** Server timestamp from a prior KasadaLogin — recomputes x-kpsdk-cd from it. */
+  kpsdk_st: number;
+  x_kpsdk_ct?: string;
+  x_kpsdk_v?: string;
+  x_kpsdk_h?: string;
+  site?: string;
+}
+
+/**
+ * Kasada solve result. Unlike reCAPTCHA/tmpt there is no `token` — replay `headers`
+ * (user-agent + client hints) with your request and send the `x_kpsdk_*` values. Pass
+ * this whole object back to `kasadaReload()` to keep a session fresh.
+ */
+export interface KasadaResult {
+  success: boolean;
+  task: string;
+  site: string;
+  /** Identity headers to send with the request (user-agent + sec-ch-ua*). */
+  headers: Record<string, string>;
+  x_kpsdk_ct: string;
+  x_kpsdk_cd: string;
+  x_kpsdk_v: string;
+  x_kpsdk_h: string;
+  kpsdk_st: number | null;
+  user_agent: string;
 }
 
 export interface Balance {
@@ -113,6 +159,39 @@ export class KagedCapClient {
     });
   }
 
+  /**
+   * Start a Kasada session. Returns the full header set — keep the result and pass it to
+   * `kasadaReload()` to refresh the session later.
+   */
+  async kasadaLogin(params: KasadaLoginParams): Promise<KasadaResult> {
+    return this.request<KasadaResult>('POST', '/solve', {
+      task: 'KasadaLogin',
+      site: params.site,
+      url: params.url,
+      proxy: params.proxy,
+    });
+  }
+
+  /**
+   * Refresh a Kasada session (no proxy needed). Pass the `KasadaLogin` result directly — its
+   * `kpsdk_st` and `x_kpsdk_*` values are resent for you — or supply explicit
+   * `KasadaReloadParams`.
+   */
+  async kasadaReload(session: KasadaResult | KasadaReloadParams): Promise<KasadaResult> {
+    const p = toKasadaReloadParams(session);
+    if (p.kpsdk_st == null) {
+      throw new KagedCapError(0, 'validation_error', 'kasadaReload: kpsdk_st is required — pass the KasadaLogin result or an explicit kpsdk_st');
+    }
+    return this.request<KasadaResult>('POST', '/solve', {
+      task: 'KasadaReload',
+      site: p.site,
+      kpsdk_st: p.kpsdk_st,
+      x_kpsdk_ct: p.x_kpsdk_ct,
+      x_kpsdk_v: p.x_kpsdk_v,
+      x_kpsdk_h: p.x_kpsdk_h,
+    });
+  }
+
   /** Current balance for the API key's account. */
   async checkBalance(): Promise<Balance> {
     return this.request<Balance>('GET', '/v1/balance');
@@ -145,4 +224,22 @@ export class KagedCapClient {
 
 function stripUndefined(obj: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
+}
+
+/**
+ * Normalize either a KasadaLogin result or explicit reload params into reload inputs,
+ * carrying the session's kpsdk_st + x_kpsdk_* forward. This is what lets a login's headers
+ * flow straight into the reload request.
+ */
+export function toKasadaReloadParams(session: KasadaResult | KasadaReloadParams): KasadaReloadParams {
+  if ('x_kpsdk_cd' in session) {
+    return {
+      kpsdk_st: session.kpsdk_st ?? (undefined as unknown as number),
+      x_kpsdk_ct: session.x_kpsdk_ct,
+      x_kpsdk_v: session.x_kpsdk_v,
+      x_kpsdk_h: session.x_kpsdk_h,
+      site: session.site,
+    };
+  }
+  return session;
 }

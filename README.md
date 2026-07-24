@@ -2,8 +2,8 @@
 
 # KagedCap TypeScript SDK
 
-Solve reCAPTCHA v3 and v3 Enterprise tokens with a single API key. TypeScript-first,
-zero dependencies (uses the runtime's built-in `fetch`).
+Solve reCAPTCHA (v3, v3 Enterprise, v2), Ticketmaster tmpt, and Kasada with a single API
+key. TypeScript-first, zero dependencies (uses the runtime's built-in `fetch`).
 
 ## Install
 
@@ -50,6 +50,28 @@ const res = await kc.solve({
 You can also set `task` explicitly (`ReCaptchaV3Task`, `ReCaptchaV3TaskProxyLess`,
 `ReCaptchaV3EnterpriseTask`, `ReCaptchaV3EnterpriseTaskProxyLess`).
 
+## Kasada
+
+Kasada is a two-step flow. `kasadaLogin` starts a session (requires a proxy — the token is
+IP-bound) and returns the full header set. Keep that result and pass it to `kasadaReload` to
+refresh the session — the SDK carries the session's `kpsdk_st` and `x_kpsdk_*` values into
+the reload request for you.
+
+```ts
+// Start a session — reuse `proxy` on the request the token is minted for.
+const login = await kc.kasadaLogin({ site: 'ticketmaster', proxy: 'http://user:pass@1.2.3.4:8080' });
+
+// Send these with your request:
+//   login.headers  → user-agent + sec-ch-ua* headers
+//   login.x_kpsdk_ct / x_kpsdk_cd / x_kpsdk_v / x_kpsdk_h → x-kpsdk-* headers
+
+// Later, refresh the session (no proxy needed):
+const fresh = await kc.kasadaReload(login); // resends login.kpsdk_st + x_kpsdk_*
+console.log(fresh.x_kpsdk_cd);
+```
+
+Kasada results have **no `token`** — replay `headers` and the `x_kpsdk_*` values instead.
+
 ## Check balance
 
 ```ts
@@ -80,6 +102,8 @@ Common codes: `unauthorized`, `insufficient_funds`, `solve_failed`, `solve_timeo
 
 - `new KagedCapClient(apiKey, { baseUrl?, timeoutMs?, fetch? })`
 - `solve(params) → { success, token, task, score, verification }`
+- `kasadaLogin({ proxy, site?, url? }) → KasadaResult` (headers + `x_kpsdk_*`, no token)
+- `kasadaReload(loginResult | { kpsdk_st, x_kpsdk_ct?, x_kpsdk_v?, x_kpsdk_h? }) → KasadaResult`
 - `checkBalance() → { available_micros, display, … }`
 
 Only successful solves are billed.
