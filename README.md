@@ -54,8 +54,8 @@ You can also set `task` explicitly (`ReCaptchaV3Task`, `ReCaptchaV3TaskProxyLess
 
 Kasada is a two-step flow. `kasadaLogin` starts a session (requires a proxy — the token is
 IP-bound) and returns the full header set. Keep that result and pass it to `kasadaReload` to
-refresh the session — the SDK carries the session's `kpsdk_st` and `x_kpsdk_*` values into
-the reload request for you.
+refresh the session — the SDK carries the session's `kpsdk_st`, `hash`, and `x_kpsdk_*` values
+into the reload request for you (`hash` + `x_kpsdk_ct` are required for a valid refreshed cd).
 
 ```ts
 // Start a session — reuse `proxy` on the request the token is minted for.
@@ -66,7 +66,7 @@ const login = await kc.kasadaLogin({ site: 'ticketmaster', proxy: 'http://user:p
 //   login.x_kpsdk_ct / x_kpsdk_cd / x_kpsdk_v / x_kpsdk_h → x-kpsdk-* headers
 
 // Later, refresh the session (no proxy needed):
-const fresh = await kc.kasadaReload(login); // resends login.kpsdk_st + x_kpsdk_*
+const fresh = await kc.kasadaReload(login); // resends login.kpsdk_st + hash + x_kpsdk_*
 console.log(fresh.x_kpsdk_cd);
 ```
 
@@ -103,7 +103,7 @@ Common codes: `unauthorized`, `insufficient_funds`, `solve_failed`, `solve_timeo
 - `new KagedCapClient(apiKey, { baseUrl?, timeoutMs?, fetch? })`
 - `solve(params) → { success, token, task, score, verification }`
 - `kasadaLogin({ proxy, site?, url? }) → KasadaResult` (headers + `x_kpsdk_*`, no token)
-- `kasadaReload(loginResult | { kpsdk_st, x_kpsdk_ct?, x_kpsdk_v?, x_kpsdk_h? }) → KasadaResult`
+- `kasadaReload(loginResult | { kpsdk_st, hash, x_kpsdk_ct, x_kpsdk_v?, x_kpsdk_h? }) → KasadaResult` (`hash` + `x_kpsdk_ct` required)
 - `checkBalance() → { available_micros, display, … }`
 
 Only successful solves are billed.

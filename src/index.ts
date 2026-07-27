@@ -64,8 +64,11 @@ export interface KasadaLoginParams {
 
 /** Inputs to refresh a Kasada session (KasadaReload). */
 export interface KasadaReloadParams {
-  /** Server timestamp from a prior KasadaLogin — recomputes x-kpsdk-cd from it. */
+  /** Server timestamp from a prior KasadaLogin — the base for the refreshed x-kpsdk-cd. */
   kpsdk_st: number;
+  /** Session PoW hash (sessionHash) from the prior KasadaLogin — required; the cd seed embeds it. */
+  hash?: string;
+  /** Session token from the prior KasadaLogin — required; its leading chars seed the cd. */
   x_kpsdk_ct?: string;
   x_kpsdk_v?: string;
   x_kpsdk_h?: string;
@@ -88,6 +91,10 @@ export interface KasadaResult {
   x_kpsdk_v: string;
   x_kpsdk_h: string;
   kpsdk_st: number | null;
+  /** Session PoW hash (sessionHash) — pass back to kasadaReload() to refresh the cd. */
+  hash: string;
+  /** Kasada's trust verdict: true = high-trust token. */
+  reload: boolean;
   user_agent: string;
 }
 
@@ -186,6 +193,7 @@ export class KagedCapClient {
       task: 'KasadaReload',
       site: p.site,
       kpsdk_st: p.kpsdk_st,
+      hash: p.hash,
       x_kpsdk_ct: p.x_kpsdk_ct,
       x_kpsdk_v: p.x_kpsdk_v,
       x_kpsdk_h: p.x_kpsdk_h,
@@ -235,6 +243,7 @@ export function toKasadaReloadParams(session: KasadaResult | KasadaReloadParams)
   if ('x_kpsdk_cd' in session) {
     return {
       kpsdk_st: session.kpsdk_st ?? (undefined as unknown as number),
+      hash: session.hash,
       x_kpsdk_ct: session.x_kpsdk_ct,
       x_kpsdk_v: session.x_kpsdk_v,
       x_kpsdk_h: session.x_kpsdk_h,
