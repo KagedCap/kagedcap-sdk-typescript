@@ -26,12 +26,28 @@ const { token, score } = await kc.solve({
   sitekey: '6LcvL3UrAAAAAO_9u8Seiuf-I6F_tP_jSS-zndXV',
   url: 'https://www.ticketmaster.com',
   action: 'Event',
-  // Send a real desktop UA — the token embeds it, so match the browser your traffic presents.
-  userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   enterprise: true,
 });
 console.log(token);
 ```
+
+## User agent
+
+The token embeds the UA it was minted under, so every solve carries one. Omit `userAgent` and
+the SDK sends `DEFAULT_USER_AGENT` — the same Chrome desktop profile the solver fleets run, so
+the token agrees with the identity that produced it. Pass your own to override it:
+
+```ts
+import { DEFAULT_USER_AGENT } from '@kagedcap/sdk';
+
+console.log(DEFAULT_USER_AGENT);
+// Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36
+
+await kc.solve({ sitekey: '6Lc…', url: 'https://example.com', action: 'login', userAgent: myUa });
+```
+
+Kasada is the exception — it takes no `userAgent` at all. `kasadaLogin` returns the identity it
+actually used in `headers` / `user_agent`; replay that.
 
 ## Solving with a proxy
 
@@ -105,5 +121,6 @@ Common codes: `unauthorized`, `insufficient_funds`, `solve_failed`, `solve_timeo
 - `kasadaLogin({ proxy, site?, url? }) → KasadaResult` (headers + `x_kpsdk_*`, no token)
 - `kasadaReload(loginResult | { kpsdk_st, hash, x_kpsdk_ct, x_kpsdk_v?, x_kpsdk_h? }) → KasadaResult` (`hash` + `x_kpsdk_ct` required)
 - `checkBalance() → { available_micros, display, … }`
+- `DEFAULT_USER_AGENT` — the UA a solve sends when you don't pass one
 
 Only successful solves are billed.

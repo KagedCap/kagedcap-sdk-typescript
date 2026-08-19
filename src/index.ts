@@ -9,6 +9,15 @@
  *   const fresh = await kc.kasadaReload(login);
  */
 
+/**
+ * User agent sent when a solve omits one. The gateway never fills a UA in, but the solver
+ * fleets run this exact Chrome desktop profile — defaulting to it here means the token embeds
+ * the identity the solver actually presents instead of contradicting it. Bump the Chrome
+ * version on this line when the fleets move.
+ */
+export const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36';
+
 export const TASKS = [
   'ReCaptchaV3Task',
   'ReCaptchaV3TaskProxyLess',
@@ -37,6 +46,7 @@ export interface SolveParams {
   enterprise?: boolean;
   /** Proxy (`host:port:user:pass` or `scheme://user:pass@host:port`). Omit for a ProxyLess solve. */
   proxy?: string;
+  /** User agent the token is minted under. Defaults to {@link DEFAULT_USER_AGENT}. */
   userAgent?: string;
   device?: 'desktop' | 'mobile';
   enhanced?: boolean;
@@ -134,6 +144,14 @@ export function deriveTask(enterprise: boolean, hasProxy: boolean, version: 'v2'
   return `${base}${suffix}` as Task;
 }
 
+/**
+ * Kasada is identity-bound: the gateway strips `userAgent` for that fleet and the harvester
+ * reports the identity it actually used, so we must never invent one for these tasks.
+ */
+function isKasadaTask(task: Task): boolean {
+  return task === 'KasadaLogin' || task === 'KasadaReload';
+}
+
 export class KagedCapClient {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
@@ -159,7 +177,8 @@ export class KagedCapClient {
       sitekey: params.sitekey,
       action: params.action,
       proxy: params.proxy,
-      userAgent: params.userAgent,
+      // An explicit userAgent always wins; an empty one counts as absent.
+      userAgent: isKasadaTask(task) ? params.userAgent : params.userAgent || DEFAULT_USER_AGENT,
       device: params.device,
       enhanced: params.enhanced,
       secretKey: params.secretKey,
