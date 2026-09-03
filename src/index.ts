@@ -1,5 +1,5 @@
 /**
- * KagedCap TypeScript SDK — solve reCAPTCHA, Ticketmaster tmpt, and Kasada with an API key.
+ * KagedCap TypeScript SDK — solve reCAPTCHA, Ticketmaster tmpt/evaluate, and Kasada with an API key.
  *
  *   const kc = new KagedCapClient(process.env.KAGEDCAP_API_KEY!);
  *   const { token } = await kc.solve({ sitekey: '6Lc…', url: 'https://…', action: 'login', enterprise: true });
@@ -7,6 +7,9 @@
  *   // Kasada — the login session keeps its headers and resends them on reload.
  *   const login = await kc.kasadaLogin({ site: 'ticketmaster', proxy });
  *   const fresh = await kc.kasadaReload(login);
+ *
+ *   // Ticketmaster EPSF — the URL host decides whether it's a phone verify or a queue join.
+ *   const { token, decision } = await kc.evaluate({ url: 'https://auth.ticketmaster.com/…', proxy });
  */
 
 /**
@@ -26,6 +29,7 @@ export const TASKS = [
   'ReCaptchaV2Task',
   'ReCaptchaV2TaskProxyLess',
   'TicketmasterTmptTask',
+  'EvaluateTask',
   'KasadaLogin',
   'KasadaReload',
 ] as const;
@@ -106,6 +110,37 @@ export interface KasadaResult {
   /** Kasada's trust verdict: true = high-trust token. */
   reload: boolean;
   user_agent: string;
+}
+
+/** Inputs for a Ticketmaster EPSF evaluate (EvaluateTask). */
+export interface EvaluateParams {
+  /** Ticketmaster page URL — required; its host is what picks the default action. */
+  url: string;
+  /** Proxy — required; the EPSF token is scored against the IP that requested it. */
+  proxy: string;
+  /**
+   * Which step to evaluate. Deliberately not defaulted: leave it unset and the host decides —
+   * `auth.*` verifies a phone, every other Ticketmaster host joins a queue — and sending a
+   * value here would override that.
+   */
+  action?: 'verify_phone' | 'join_queue';
+  /** Phone with country prefix, e.g. '+12025550123' — verify_phone only. */
+  phone_number?: string;
+  /** Queue id — join_queue only. */
+  queueId?: string;
+  /** Event id — join_queue only. */
+  eventId?: string;
+  /** User agent — selects the whole device profile, not just the header. Defaults to {@link DEFAULT_USER_AGENT}. */
+  userAgent?: string;
+}
+
+/** EPSF evaluate result. Replay `token` on the next APS step. */
+export interface EvaluateResult {
+  success: boolean;
+  task: string;
+  /** EPSF allow token. */
+  token: string;
+  decision: 'allow' | 'challenge' | 'block';
 }
 
 export interface Balance {
@@ -216,6 +251,25 @@ export class KagedCapClient {
       x_kpsdk_ct: p.x_kpsdk_ct,
       x_kpsdk_v: p.x_kpsdk_v,
       x_kpsdk_h: p.x_kpsdk_h,
+    });
+  }
+
+  /**
+   * Evaluate a Ticketmaster EPSF step and return the allow token to replay on the next APS
+   * request. Check `decision` — only 'allow' is a clean pass.
+   */
+  async evaluate(params: EvaluateParams): Promise<EvaluateResult> {
+    return this.request<EvaluateResult>('POST', '/solve', {
+      task: 'EvaluateTask',
+      url: params.url,
+      proxy: params.proxy,
+      // Omitted unless the caller asked for one — that's what lets the host-based default apply.
+      action: params.action,
+      phone_number: params.phone_number,
+      queueId: params.queueId,
+      eventId: params.eventId,
+      // Same default as solve(): the UA the solver fleets actually run.
+      userAgent: params.userAgent || DEFAULT_USER_AGENT,
     });
   }
 
