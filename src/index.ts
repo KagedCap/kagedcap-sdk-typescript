@@ -291,6 +291,28 @@ function budgetFor(params: Pick<SolveParams, 'deadlineMs' | 'signal'>): Budget {
   return { signal: params.signal, deadlineMs, deadlineAt: Date.now() + deadlineMs };
 }
 
+/**
+ * reCAPTCHA tasks are the ONLY ones whose result the async endpoint can carry.
+ *
+ * A v2 job row stores a single `token` string, and `GET /v2/solve/{id}` returns that and
+ * nothing else. Per fleet that means:
+ *
+ *   reCAPTCHA  token (+ score/verification, which v2 drops — see SolveJob)
+ *   tmpt       token                              — representable
+ *   evaluate   token + `decision`                 — `decision` would be lost
+ *   Kasada     NO token at all: headers, x_kpsdk_ct/cd/v/h, hash, kpsdk_st
+ *
+ * Kasada is what turns a cosmetic gap into a billing bug: the solve dispatches, succeeds, is
+ * charged for, and the job row has nowhere to put any of it — the caller polls to `done` and
+ * reads `token: null`. So non-reCAPTCHA work goes down the synchronous `/solve` path, which
+ * returns each fleet's full shape.
+ *
+ * Widen this ONLY when the job row can carry the fleet's result, not when v2 merely accepts it.
+ */
+function isRecaptchaTask(task: Task): boolean {
+  return task.startsWith('ReCaptcha');
+}
+
 /** Derive the task string from version, the enterprise flag, and whether a proxy is present. */
 export function deriveTask(enterprise: boolean, hasProxy: boolean, version: 'v2' | 'v3' = 'v3'): Task {
   const suffix = hasProxy ? 'Task' : 'TaskProxyLess';
@@ -364,6 +386,15 @@ export class KagedCapClient {
   async solve(params: SolveParams): Promise<SolveResult> {
     const task = resolveTask(params);
     const budget = budgetFor(params);
+    /*
+     * tmpt, evaluate and Kasada go over `/solve`. Not a limitation of those fleets — the async
+     * job row cannot hold their results (see isRecaptchaTask). This stays transparent: the
+     * caller still gets that fleet's full response, still bounded by `deadlineMs` and still
+     * cancellable via `signal`; only the transport differs.
+     */
+    if (!isRecaptchaTask(task)) {
+      return this.request<SolveResult>('POST', '/solve', { body: solveBody(task, params), budget });
+    }
     const submission = await this.submitJob(params, task, budget);
     return this.pollSolve(submission, task, budget);
   }
@@ -374,7 +405,21 @@ export class KagedCapClient {
    * {@link KagedCapClient.getSolve} to run your own loop.
    */
   async submitSolve(params: SolveParams): Promise<SolveSubmission> {
-    return this.submitJob(params, resolveTask(params), budgetFor(params));
+    const task = resolveTask(params);
+    /*
+     * Refused rather than downgraded. solve() can quietly use `/solve` because it returns the
+     * result either way, but this method's contract IS a job id — there is no honest job to hand
+     * back for a fleet the job row cannot represent, and returning one would promise a result
+     * that never arrives.
+     */
+    if (!isRecaptchaTask(task)) {
+      throw new KagedCapError(
+        0,
+        'validation_error',
+        `submitSolve: ${task} is not supported on the async endpoint — its result cannot be represented by a job. Use solve(), which runs it synchronously.`,
+      );
+    }
+    return this.submitJob(params, task, budgetFor(params));
   }
 
   /**
