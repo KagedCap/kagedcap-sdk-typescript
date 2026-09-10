@@ -1,6 +1,6 @@
 {
   "name": "@kagedcap/sdk",
-  "version": "0.2.1",
+  "version": "1.0.0",
   "description": "Official KagedCap TypeScript SDK — solve reCAPTCHA, Ticketmaster tmpt, and Kasada.",
   "license": "MIT",
   "type": "module",
