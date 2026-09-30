@@ -218,10 +218,24 @@ try {
 }
 ```
 
-From the gateway: `unauthorized`, `insufficient_funds`, `validation_error`, `proxy_required`,
-`proxy_not_allowed`, `solve_failed`, `solve_timeout`, `concurrency_limit_exceeded`,
-`callback_url_invalid`, `not_found` (unknown job id, or one that isn't yours — same answer
-either way), `proxyless_disabled`, `maintenance`, `internal_error`.
+From the gateway (`.code`, paired with the HTTP `.status`): `unauthorized` (401),
+`account_suspended` (403), `host_not_allowed` (403 — the key's allowlist doesn't cover the page
+host), `not_found` (404 — unknown job id, or one that isn't yours; same answer either way),
+`validation_error` (400), `proxy_invalid` (400 — proxy malformed or disallowed, rejected
+pre-flight before any solve runs), `callback_url_invalid` (400), `proxy_unreachable` (**422** —
+the solve ran and *your* proxy never answered, so it isn't billed; this was `502` before
+2026-09-24), `insufficient_funds` (402), `key_spend_cap_reached` (402),
+`subscription_quota_exhausted` (402), `subscription_past_due` (402), `idempotency_conflict` (409),
+`concurrency_limit_exceeded` (429), `key_frozen` (429 — the key auto-freezes after a burst of
+failed solves, usually bad proxies), `rate_limited` (429), `overloaded` (429), `solve_failed`
+(502 — a solve was attempted and failed; not billed, and blindly retrying won't help),
+`solve_timeout` (504 — the solve ran past its deadline; not billed), `no_capacity` (503),
+`solver_unavailable` (503 — a node was picked but couldn't be reached), `maintenance` (503),
+`proxyless_disabled` (503), `internal_error` (500).
+
+Retry `rate_limited` / `overloaded` / `concurrency_limit_exceeded` (429), the `503`s and
+`solve_timeout` (504) with backoff. Never blindly retry `solve_failed` (502) or `proxy_unreachable`
+(422): a real attempt ran, so fix the input — for 422 it's always the proxy.
 
 Raised by the SDK itself, with `.status` 0: `timeout` (`deadlineMs` ran out), `canceled`
 (`signal` aborted), `result_expired` (the token was cleared before you polled), `network_error`.
