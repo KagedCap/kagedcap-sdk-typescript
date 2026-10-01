@@ -194,6 +194,10 @@ console.log(queue.token); // EPSF allow token → send on the next APS step
 `userAgent` matters here: the solver picks the whole device profile from it (platform, screen,
 GPU, client hints). Omit it and you get `DEFAULT_USER_AGENT`, same as `solve`.
 
+Like `solve`, `evaluate` submits to `POST /v2/solve` and polls `GET /v2/solve/{id}`, so it takes
+the same `deadlineMs` / `signal` bounds. Completion is read from `decision`, not the token: a
+`challenge` or `block` verdict is a finished result that comes back with an empty `token`.
+
 ## Check balance
 
 ```ts
@@ -249,7 +253,7 @@ Raised by the SDK itself, with `.status` 0: `timeout` (`deadlineMs` ran out), `c
 - `solveDeprecated(params) → { success, token, task, score, verification }` — the old single-request `POST /solve`
 - `kasadaLogin({ proxy, site?, url? }) → KasadaResult` (headers + `x_kpsdk_*`, no token)
 - `kasadaReload(loginResult | { kpsdk_st, hash, x_kpsdk_ct, x_kpsdk_v?, x_kpsdk_h? }) → KasadaResult` (`hash` + `x_kpsdk_ct` required)
-- `evaluate({ url, proxy, action?, phone_number?, queueId?, eventId?, userAgent? }) → { success, task, token, decision }`
+- `evaluate({ url, proxy, action?, phone_number?, queueId?, eventId?, userAgent?, deadlineMs?, signal? }) → { success, task, token, decision }` — submits to `/v2/solve` and polls
 - `checkBalance() → { available_micros, display, … }`
 - `DEFAULT_USER_AGENT` — the UA a solve sends when you don't pass one
 - `DEFAULT_DEADLINE_MS` (120000) / `DEFAULT_POLL_INTERVAL_MS` (5000)
@@ -258,7 +262,7 @@ Raised by the SDK itself, with `.status` 0: `timeout` (`deadlineMs` ran out), `c
 `userAgent?`, `device?`, `enhanced?`, `secretKey?`, plus the async-only `deadlineMs?`, `signal?`,
 `callbackUrl?`, `idempotencyKey?`.
 
-`kasadaLogin`, `kasadaReload`, `evaluate` and `checkBalance` are unchanged — they still make a
-single synchronous request. Only `solve` moved to submit-and-poll.
+`solve` and `evaluate` both submit to `/v2/solve` and poll for the result. `kasadaLogin`,
+`kasadaReload` and `checkBalance` still make a single synchronous request.
 
 Only successful solves are billed.

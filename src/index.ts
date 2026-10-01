@@ -93,6 +93,8 @@ export interface SolveResult {
   task: string;
   score: number | null;
   verification: unknown | null;
+  /** EPSF verdict — set only for an evaluate solve, null for every other family. */
+  decision?: 'allow' | 'challenge' | 'block' | null;
   /** Job id — v2 only, so absent from {@link KagedCapClient.solveDeprecated}. */
   id?: string;
   /** Solver time in ms. The gateway omits it when it has no timing; never depend on it. */
@@ -117,8 +119,9 @@ export interface SolveSubmission {
 }
 
 /**
- * `GET /v2/solve/{id}`. Note what is NOT here: no `task`, no `score`, no `verification` — the
- * status payload reports the job, not the v1 solve envelope.
+ * `GET /v2/solve/{id}`. The gateway stores each fleet's full result, so a finished job carries
+ * the solved fields for its family: `token` (+ `score`/`verification`) for reCAPTCHA/tmpt,
+ * `decision` for evaluate. `status` is the completion test — not `success`.
  */
 export interface SolveJob {
   /** True only when `status` is 'done'. Branch on `status`, not on this. */
@@ -127,10 +130,17 @@ export interface SolveJob {
   status: SolveStatus;
   /**
    * The solved token — null while running, and null again once the gateway clears it about five
-   * minutes after completion (a reCAPTCHA token is dead in ~2 anyway). A 'done' job with a null
-   * token is an expired result, not an empty one.
+   * minutes after completion (a reCAPTCHA token is dead in ~2 anyway). For reCAPTCHA/tmpt a
+   * 'done' job with a null token is an expired result, not an empty one; evaluate instead signals
+   * expiry through a missing `decision`, since a 'challenge'/'block' token is legitimately empty.
    */
   token: string | null;
+  /** reCAPTCHA score, when the finished solve carried one. */
+  score?: number | null;
+  /** reCAPTCHA verification block, when the finished solve carried one. */
+  verification?: unknown | null;
+  /** EPSF verdict — present on a finished evaluate job. */
+  decision?: 'allow' | 'challenge' | 'block' | null;
   /** Error code, present once `status` is 'failed'. */
   error?: string;
   /** Timings the gateway may not have. Both are optional and may be null. */
@@ -208,6 +218,10 @@ export interface EvaluateParams {
   eventId?: string;
   /** User agent — selects the whole device profile, not just the header. Defaults to {@link DEFAULT_USER_AGENT}. */
   userAgent?: string;
+  /** Total budget in ms for the submit and every poll. Defaults to {@link DEFAULT_DEADLINE_MS}. */
+  deadlineMs?: number;
+  /** Abort the evaluate early — honoured by the submit and by every poll in between. */
+  signal?: AbortSignal;
 }
 
 /** EPSF evaluate result. Replay `token` on the next APS step. */
@@ -317,25 +331,12 @@ function budgetFor(params: Pick<SolveParams, 'deadlineMs' | 'signal'>): Budget {
 }
 
 /**
- * reCAPTCHA tasks are the ONLY ones whose result the async endpoint can carry.
- *
- * A v2 job row stores a single `token` string, and `GET /v2/solve/{id}` returns that and
- * nothing else. Per fleet that means:
- *
- *   reCAPTCHA  token (+ score/verification, which v2 drops — see SolveJob)
- *   tmpt       token                              — representable
- *   evaluate   token + `decision`                 — `decision` would be lost
- *   Kasada     NO token at all: headers, x_kpsdk_ct/cd/v/h, hash, kpsdk_st
- *
- * Kasada is what turns a cosmetic gap into a billing bug: the solve dispatches, succeeds, is
- * charged for, and the job row has nowhere to put any of it — the caller polls to `done` and
- * reads `token: null`. So non-reCAPTCHA work goes down the synchronous `/solve` path, which
- * returns each fleet's full shape.
- *
- * Widen this ONLY when the job row can carry the fleet's result, not when v2 merely accepts it.
+ * EvaluateTask is the one family whose finished result is read from `decision` rather than
+ * `token`: a 'challenge'/'block' verdict legitimately carries an empty token, so the token's
+ * absence cannot stand in for the result's. Every other family reports its result as a `token`.
  */
-function isRecaptchaTask(task: Task): boolean {
-  return task.startsWith('ReCaptcha');
+function isEvaluateTask(task: Task): boolean {
+  return task === 'EvaluateTask';
 }
 
 /** Derive the task string from version, the enterprise flag, and whether a proxy is present. */
@@ -399,6 +400,10 @@ export class KagedCapClient {
   /**
    * Solve a captcha and return the token. Throws KagedCapError on failure.
    *
+   * Handles reCAPTCHA, Ticketmaster tmpt and evaluate — all over the async path below. For
+   * Kasada use {@link KagedCapClient.kasadaLogin} / {@link KagedCapClient.kasadaReload}; a Kasada
+   * task has no token to return here and is rejected with `validation_error`.
+   *
    * Blocks until the solve lands, exactly as it always has — but underneath it now submits to
    * `/v2/solve` and polls `/v2/solve/{id}` every `pollIntervalMs` rather than holding one long
    * request open. That is the whole point of v2: waiting no longer costs a socket, so a busy
@@ -410,16 +415,17 @@ export class KagedCapClient {
    */
   async solve(params: SolveParams): Promise<SolveResult> {
     const task = resolveTask(params);
-    const budget = budgetFor(params);
-    /*
-     * tmpt, evaluate and Kasada go over `/solve`. Not a limitation of those fleets — the async
-     * job row cannot hold their results (see isRecaptchaTask). This stays transparent: the
-     * caller still gets that fleet's full response, still bounded by `deadlineMs` and still
-     * cancellable via `signal`; only the transport differs.
-     */
-    if (!isRecaptchaTask(task)) {
-      return this.request<SolveResult>('POST', '/solve', { body: solveBody(task, params), budget });
+    // reCAPTCHA, tmpt and evaluate all submit-and-poll: the job row now carries each one's full
+    // result. Kasada is the exception — it has no token to hand back here, so it is refused
+    // rather than routed to the async endpoint.
+    if (isKasadaTask(task)) {
+      throw new KagedCapError(
+        0,
+        'validation_error',
+        `solve: ${task} has no token to return — use kasadaLogin() or kasadaReload()`,
+      );
     }
+    const budget = budgetFor(params);
     const submission = await this.submitJob(params, task, budget);
     return this.pollSolve(submission, task, budget);
   }
@@ -431,17 +437,13 @@ export class KagedCapClient {
    */
   async submitSolve(params: SolveParams): Promise<SolveSubmission> {
     const task = resolveTask(params);
-    /*
-     * Refused rather than downgraded. solve() can quietly use `/solve` because it returns the
-     * result either way, but this method's contract IS a job id — there is no honest job to hand
-     * back for a fleet the job row cannot represent, and returning one would promise a result
-     * that never arrives.
-     */
-    if (!isRecaptchaTask(task)) {
+    // reCAPTCHA, tmpt and evaluate are all valid async jobs. Kasada takes a differently shaped
+    // input and returns no token, so there is no honest job id to hand back for it.
+    if (isKasadaTask(task)) {
       throw new KagedCapError(
         0,
         'validation_error',
-        `submitSolve: ${task} is not supported on the async endpoint — its result cannot be represented by a job. Use solve(), which runs it synchronously.`,
+        `submitSolve: ${task} takes Kasada-shaped inputs — use kasadaLogin() or kasadaReload()`,
       );
     }
     return this.submitJob(params, task, budgetFor(params));
@@ -471,10 +473,26 @@ export class KagedCapClient {
 
   /** Shared by solve() and submitSolve() so the two cannot drift apart. */
   private async submitJob(params: SolveParams, task: Task, budget: Budget): Promise<SolveSubmission> {
-    const submission = await this.request<SolveSubmission>('POST', '/v2/solve', {
-      body: { ...solveBody(task, params), callback_url: params.callbackUrl },
+    return this.submitBody(
+      { ...solveBody(task, params), callback_url: params.callbackUrl },
       budget,
-      headers: params.idempotencyKey ? { 'Idempotency-Key': params.idempotencyKey } : undefined,
+      params.idempotencyKey,
+    );
+  }
+
+  /**
+   * POST a prepared body to `/v2/solve` and return the acceptance — the job id to poll. The one
+   * place the submit happens, so solve() and evaluate() queue jobs the exact same way.
+   */
+  private async submitBody(
+    body: Record<string, unknown>,
+    budget: Budget,
+    idempotencyKey?: string,
+  ): Promise<SolveSubmission> {
+    const submission = await this.request<SolveSubmission>('POST', '/v2/solve', {
+      body,
+      budget,
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
     });
     // A 202 without an id would send the poll loop at /v2/solve/undefined and grind out the
     // whole deadline before saying anything useful. Fail on the spot instead.
@@ -554,10 +572,15 @@ export class KagedCapClient {
   /**
    * Evaluate a Ticketmaster EPSF step and return the allow token to replay on the next APS
    * request. Check `decision` — only 'allow' is a clean pass.
+   *
+   * Submits to `/v2/solve` and polls `/v2/solve/{id}`, exactly like {@link KagedCapClient.solve}:
+   * `deadlineMs` bounds the whole wait and `signal` cancels it. Completion is read from
+   * `decision`, not the token — a 'challenge'/'block' verdict comes back with an empty token.
    */
   async evaluate(params: EvaluateParams): Promise<EvaluateResult> {
-    return this.request<EvaluateResult>('POST', '/solve', {
-      body: {
+    const budget = budgetFor(params);
+    const submission = await this.submitBody(
+      {
         task: 'EvaluateTask',
         url: params.url,
         proxy: params.proxy,
@@ -569,7 +592,16 @@ export class KagedCapClient {
         // Same default as solve(): the UA the solver fleets actually run.
         userAgent: params.userAgent || DEFAULT_USER_AGENT,
       },
-    });
+      budget,
+    );
+    const result = await this.pollSolve(submission, 'EvaluateTask', budget);
+    return {
+      success: result.success,
+      task: result.task,
+      token: result.token,
+      // pollSolve already raised `result_expired` if the decision was absent, so it is set here.
+      decision: result.decision as 'allow' | 'challenge' | 'block',
+    };
   }
 
   /** Current balance for the API key's account. */
@@ -644,21 +676,25 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 
 /**
  * Map a finished job onto the v1-shaped result callers already destructure, so swapping the
- * transport under `solve()` does not change what comes back out of it.
+ * transport under `solve()` does not change what comes back out of it. The job row now carries
+ * each family's full result, so `score`/`verification`/`decision` are read off it rather than
+ * nulled.
  */
 function doneResult(job: SolveJob, task: Task): SolveResult {
-  // 'done' with no token is an EXPIRED result, not an empty one: the gateway clears the token
-  // about five minutes after completion. Returning '' here would hand the caller a string that
-  // fails verification silently, which is the worse failure by far.
-  if (!job.token) throw resultExpired(job.id);
+  const isEvaluate = isEvaluateTask(task);
+  // A 'done' job whose result field is empty is an EXPIRED result, not an empty one: the gateway
+  // clears results about five minutes after completion. The test is per family — evaluate reads
+  // `decision` (a 'challenge'/'block' verdict carries an empty token on purpose), everything else
+  // reads `token`. Returning an empty value here would fail verification silently, the worse
+  // failure by far.
+  if (isEvaluate ? !job.decision : !job.token) throw resultExpired(job.id);
   return {
     success: true,
-    token: job.token,
+    token: job.token ?? '',
     task,
-    // v2's status payload carries neither a score nor the /solve verification block. Nothing to
-    // report is reported as nothing — solveDeprecated is still the path that returns both.
-    score: null,
-    verification: null,
+    score: job.score ?? null,
+    verification: job.verification ?? null,
+    decision: isEvaluate ? (job.decision ?? null) : null,
     id: job.id,
     solve_ms: job.solve_ms ?? null,
     elapsed_ms: job.elapsed_ms ?? null,
