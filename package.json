@@ -1,6 +1,6 @@
 {
   "name": "@kagedcap/sdk",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Official KagedCap TypeScript SDK — solve reCAPTCHA, Ticketmaster tmpt, and Kasada.",
   "license": "MIT",
   "type": "module",
@@ -10,8 +10,10 @@
   "files": ["dist"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "prepare": "tsc -p tsconfig.json"
+    "prepare": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/retry.test.mjs"
   },
+  "engines": { "node": ">=18" },
   "keywords": ["kagedcap", "recaptcha", "captcha", "solver", "kasada", "ticketmaster"],
   "devDependencies": { "typescript": "^5.7.3" }
 }

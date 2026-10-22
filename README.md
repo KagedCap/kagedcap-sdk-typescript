@@ -103,9 +103,93 @@ const res = await kc.solveDeprecated({ sitekey: '6Lc…', url: 'https://…', ac
 res.verification; // ← only this path returns the verification block and a score
 ```
 
-It takes the same params minus the async-only ones (`deadlineMs`, `signal`, `callbackUrl`,
-`idempotencyKey`), and it is the one call that still returns `score` / `verification`: the v2
-status payload carries neither, so `solve()` reports both as `null`.
+It takes the same params minus the async-only ones (`deadlineMs`, `signal`, `callbackUrl`),
+and it is the one call that still returns `score` / `verification`: the v2 status payload
+carries neither, so `solve()` reports both as `null`. Every call carries an `Idempotency-Key` —
+yours, or a UUIDv4 minted per call — so a request the API never saw (a dropped connection, or
+a page the edge made itself) is retried within `timeoutMs` with the same key, and the key comes
+back on `res.idempotencyKey`. A `429` / `5xx` that came from the API is never retried on this
+path, and no retry is sent more than 100 s after the first attempt (see [Retries](#retries)).
+
+## Retries
+
+Railway's edge in front of the gateway sheds load with a bare `429` before a request reaches
+the API, and the API itself answers `429` / `5xx` when a fleet is saturated. Since 1.0.1 the SDK
+retries those instead of failing the solve — on by default, no code change needed. The policy
+below is shared by every KagedCap SDK.
+
+**What is retried.** HTTP `429`, `500`, `502`, `503`, `504` and transport failures (connection
+refused/reset, DNS, a per-request timeout), on:
+
+- the v2 submit (`POST /v2/solve`) inside `solve()`, `submitSolve()` and `evaluate()`;
+- the v2 poll (`GET /v2/solve/{id}`) inside `solve()` / `evaluate()`, and `getSolve()`.
+
+**The v1 `solveDeprecated()` is different.** Every call carries an `Idempotency-Key` (yours,
+or one the SDK mints), and it retries only failures the API never saw: a transport error, or a
+`429` / `502` / `503` / `504` *without* our JSON envelope — the page Railway or Cloudflare
+serves when the request was shed before the gateway. A `429` / `5xx` that carries the envelope
+(an `error` field) came from the API, and is **not** retried: the gateway claims the key as its
+very first step and holds it for 120 s, so a same-key retry can only answer
+`409 idempotency_conflict`, and the only honest outcome is the original error — which is what
+you get, straight away. Should a retry meet that `409` anyway, the error you get is the last
+transient failure (with `.attempts`), not the `409`. And because that claim lapses after 120 s,
+no v1 retry is *sent* more than 100 s (`V1_RETRY_WINDOW_MS`) after the call's first attempt —
+past it the gateway would no longer deduplicate but run, and bill, a second solve. When the
+window closes you get the last real response, with `.attempts` and `.waitedMs` and a message
+that says why, exactly as when the budget runs out.
+
+**Never retried**, whatever status they arrive with: `validation_error`, `unauthorized`,
+`key_revoked`, `account_suspended`, `insufficient_funds`, `key_spend_cap_reached`,
+`proxy_invalid`, `proxy_required`, `proxy_not_allowed`, `unsupported_task`, `action_required`,
+`callback_url_invalid`, `not_found`, `idempotency_conflict`, `key_frozen`,
+`subscription_quota_exhausted`, `subscription_past_due`, `host_not_allowed` — and a job whose
+poll body says `status: 'failed'`, which is the solve's verdict. On v2 a `5xx` on the *submit*
+says nothing about the solve (the verdict comes through the poll), so it is transient.
+
+**Backoff.** Exponential with full jitter: the wait before retry *n* is random in
+`[50 ms, min(250ms · 2ⁿ, 5s)]`. No wait is ever shorter than 50 ms — not for a `Retry-After`
+of `0` or garbage (both fall back to the backoff), and not for a `0`/negative
+`initialBackoffMs`, which means the default. A `Retry-After` header (seconds or HTTP-date) is
+honoured instead of the backoff, capped at 10 s; the value exposed on the error is capped at
+24 h, and a date outside the years 1970–9999 is ignored. Between polls that *did* answer,
+`pollIntervalMs` still applies.
+
+**Deadline.** Retries continue until `deadlineMs` runs out (`timeoutMs` for `getSolve` and
+`solveDeprecated`). The remaining budget is checked *before* each attempt is counted, and a
+retry is not started with less than 500 ms left — an attempt the deadline would cut off cannot
+succeed. When the budget runs out you get the **last real response's** `.status`, `.code` and
+`.requestId` (never the status of a trailing attempt the deadline cut short), so
+`e.code === 'rate_limited'` still works, plus `.attempts`, `.waitedMs` and a message that says
+so:
+
+```
+submit: gave up after 14 attempts over 119872ms — last response HTTP 429 error: HTTP 429
+```
+
+If nothing ever answered — the very first request ran past the deadline — the code is `timeout`,
+and `.attempts` is `1`.
+
+**Cancelling.** Aborting `signal` during a backoff, or mid-request, rejects with code `canceled`
+at once; nothing further is retried.
+
+**Idempotency.** Every v2 submit and every v1 `solveDeprecated()` call carries an
+`Idempotency-Key`: yours, or a UUIDv4 the SDK generates per call and reuses on each retry of
+that request. A retry after a `5xx` that actually landed therefore returns the original job
+instead of queuing — and billing — a second one. The key is on
+`SolveSubmission.idempotencyKey`, `SolveResult.idempotencyKey` (both paths) and
+`KagedCapError.idempotencyKey`.
+
+**Tuning or turning it off:**
+
+```ts
+new KagedCapClient(key, { retry: false });                       // never retry
+new KagedCapClient(key, { retry: { maxAttempts: 3 } });          // bound attempts
+new KagedCapClient(key, { retry: { initialBackoffMs: 500, maxBackoffMs: 8_000, maxRetryAfterMs: 30_000 } });
+```
+
+Defaults are exported as `DEFAULT_RETRY`; the floors as `MIN_BACKOFF_MS` (50) and
+`MIN_ATTEMPT_BUDGET_MS` (500). A retry field that would break the arithmetic (zero, negative,
+NaN) is replaced by its default rather than refused.
 
 ## User agent
 
@@ -237,30 +321,36 @@ failed solves, usually bad proxies), `rate_limited` (429), `overloaded` (429), `
 `solver_unavailable` (503 — a node was picked but couldn't be reached), `maintenance` (503),
 `proxyless_disabled` (503), `internal_error` (500).
 
-Retry `rate_limited` / `overloaded` / `concurrency_limit_exceeded` (429), the `503`s and
-`solve_timeout` (504) with backoff. Never blindly retry `solve_failed` (502) or `proxy_unreachable`
-(422): a real attempt ran, so fix the input — for 422 it's always the proxy.
+On the v2 path the SDK already retries `rate_limited` / `overloaded` /
+`concurrency_limit_exceeded` (429), the `503`s, `solve_timeout` (504) and `500` with backoff
+until your deadline — see [Retries](#retries) — so an error with one of those codes means the
+whole budget was spent on them; `.attempts` and `.waitedMs` say how. `key_frozen` (429) is never
+retried — it is a decision about the key, not a load condition. On the v1 path no API-made
+`429` / `5xx` is retried at all. `proxy_unreachable` (422) is never retried anywhere: a real
+attempt ran, so fix the proxy.
 
-Raised by the SDK itself, with `.status` 0: `timeout` (`deadlineMs` ran out), `canceled`
-(`signal` aborted), `result_expired` (the token was cleared before you polled), `network_error`.
+Raised by the SDK itself, with `.status` 0: `timeout` (`deadlineMs` ran out before anything
+answered), `canceled` (`signal` aborted), `result_expired` (the token was cleared before you
+polled), `network_error`.
 
 ## API
 
-- `new KagedCapClient(apiKey, { baseUrl?, timeoutMs?, pollIntervalMs?, fetch? })`
-- `solve(params) → { success, token, task, score, verification, id?, solve_ms?, elapsed_ms? }` — submits and polls until done
-- `submitSolve(params) → { success, id, status }` — submits only; pair with `callbackUrl` or `getSolve`
+- `new KagedCapClient(apiKey, { baseUrl?, timeoutMs?, pollIntervalMs?, fetch?, retry? })`
+- `solve(params) → { success, token, task, score, verification, id?, solve_ms?, elapsed_ms?, idempotencyKey? }` — submits and polls until done
+- `submitSolve(params) → { success, id, status, idempotencyKey }` — submits only; pair with `callbackUrl` or `getSolve`
 - `getSolve(id, { signal? }) → { success, id, status, token, error?, solve_ms?, elapsed_ms?, created_at, completed_at?, callback? }`
-- `solveDeprecated(params) → { success, token, task, score, verification }` — the old single-request `POST /solve`
+- `solveDeprecated(params) → { success, token, task, score, verification, idempotencyKey }` — the old single-request `POST /solve`
 - `kasadaLogin({ proxy, site?, url? }) → KasadaResult` (headers + `x_kpsdk_*`, no token)
 - `kasadaReload(loginResult | { kpsdk_st, hash, x_kpsdk_ct, x_kpsdk_v?, x_kpsdk_h? }) → KasadaResult` (`hash` + `x_kpsdk_ct` required)
 - `evaluate({ url, proxy, action?, phone_number?, queueId?, eventId?, userAgent?, deadlineMs?, signal? }) → { success, task, token, decision }` — submits to `/v2/solve` and polls
 - `checkBalance() → { available_micros, display, … }`
 - `DEFAULT_USER_AGENT` — the UA a solve sends when you don't pass one
 - `DEFAULT_DEADLINE_MS` (120000) / `DEFAULT_POLL_INTERVAL_MS` (5000)
+- `DEFAULT_RETRY` — `{ maxAttempts: Infinity, initialBackoffMs: 250, maxBackoffMs: 5000, maxRetryAfterMs: 10000 }`; `MIN_BACKOFF_MS` (50), `MIN_ATTEMPT_BUDGET_MS` (500), `MAX_RETRY_AFTER_MS` (24 h), `V1_RETRY_WINDOW_MS` (100000); `retryDelayMs(retryIndex, policy?, retryAfterMs?)` computes one wait
 
 `solve` params: `sitekey`, `url`, `action?`, `task?`, `version?`, `enterprise?`, `proxy?`,
-`userAgent?`, `device?`, `enhanced?`, `secretKey?`, plus the async-only `deadlineMs?`, `signal?`,
-`callbackUrl?`, `idempotencyKey?`.
+`userAgent?`, `device?`, `enhanced?`, `secretKey?`, `idempotencyKey?`, plus the async-only
+`deadlineMs?`, `signal?`, `callbackUrl?`.
 
 `solve` and `evaluate` both submit to `/v2/solve` and poll for the result. `kasadaLogin`,
 `kasadaReload` and `checkBalance` still make a single synchronous request.
