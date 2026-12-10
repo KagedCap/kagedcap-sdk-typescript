@@ -32,7 +32,13 @@ export const TASKS = [
   'ReCaptchaV3EnterpriseTaskProxyLess',
   'ReCaptchaV2Task',
   'ReCaptchaV2TaskProxyLess',
+  // Copied from the API's RECAPTCHA_V2_TASKS / TMPT_TASKS 2026-12-10. `Task` is a closed union
+  // over this array, so a task missing here is one a TypeScript caller cannot name at all —
+  // these three had shipped server-side without ever reaching this list.
+  'ReCaptchaV2EnterpriseTask',
+  'ReCaptchaV2EnterpriseTaskProxyLess',
   'TicketmasterTmptTask',
+  'TicketmasterTmptTaskEnterprise',
   'EvaluateTask',
   'KasadaLogin',
   'KasadaReload',
@@ -233,8 +239,37 @@ export interface EvaluateParams {
   queueId?: string;
   /** Event id — join_queue only. */
   eventId?: string;
-  /** User agent — selects the whole device profile, not just the header. Defaults to {@link DEFAULT_USER_AGENT}. */
+  /**
+   * User agent — selects the whole device profile, not just the header. Sent as
+   * {@link DEFAULT_USER_AGENT} only on the `kasada: false` path; whenever Kasada is on,
+   * leaving it unset is what lets the harvester's own identity through. See
+   * {@link EvaluateParams.kasada}.
+   */
   userAgent?: string;
+  /**
+   * Whether to present a Kasada token on the EPSF post. **On when omitted** — the endpoint
+   * sits behind Kasada, so a token is the normal path. The harvest is run for you and billed
+   * to us, not to your account: you pay for the evaluate alone.
+   *
+   * Omitted and `true` are not the same, and the difference is what happens when the harvest
+   * fails:
+   * - omitted — on, and a failed harvest falls back to a tokenless solve with a note, so
+   *   turning it on cannot make a solve that would have worked fail.
+   * - `true` — on, and a failed harvest fails the solve. Use it when a tokenless result is
+   *   worthless to you: a solve that quietly omitted the token bills as a pass and is then
+   *   refused by APS, where the cause is invisible.
+   * - `false` — off, for a ~3s evaluate instead of a token.
+   *
+   * Whenever it is on it TAKES OVER the browser identity unless you pin `userAgent`: the
+   * harvester picks its own browser and the solver builds the reCAPTCHA to match, so the token
+   * and the fingerprint presenting it are earned by the same machine. A Kasada token replayed
+   * under a different UA than harvested it is the self-contradiction the check looks for.
+   *
+   * Much slower. Measured over 48h to 2026-12-03: a harvest is p50 ~16s and p95 ~55s against a
+   * ~3s evaluate, and 62.8% succeeded. The gateway's own 55s dispatch budget is the ceiling,
+   * so a larger `deadlineMs` does not rescue a slow harvest.
+   */
+  kasada?: boolean;
   /** Total budget in ms for the submit and every poll. Defaults to {@link DEFAULT_DEADLINE_MS}. */
   deadlineMs?: number;
   /** Abort the evaluate early — honoured by the submit and by every poll in between. */
@@ -940,8 +975,15 @@ export class KagedCapClient {
         phone_number: params.phone_number,
         queueId: params.queueId,
         eventId: params.eventId,
-        // Same default as solve(): the UA the solver fleets actually run.
-        userAgent: params.userAgent || DEFAULT_USER_AGENT,
+        // WITHHELD whenever Kasada is on, which is now the `undefined` case too since the
+        // server defaults it on: the harvester picks the identity and the solver builds the
+        // reCAPTCHA to match it, and that only happens while this field is absent. Sending the
+        // default would pin an identity the harvester never used. An explicit userAgent still
+        // wins, and the opt-out path keeps solve()'s default exactly.
+        userAgent: params.userAgent || (params.kasada === false ? DEFAULT_USER_AGENT : undefined),
+        // Passed through as-is, `false` included: the server owns the default, so an opt-out
+        // that arrived as an absent field would read as the default and silently get a harvest.
+        kasada: params.kasada,
       },
       budget,
     );
